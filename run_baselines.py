@@ -14,12 +14,14 @@ from torch.utils.data import DataLoader, Dataset, Subset
 
 from data.dataset import DATASET_NAMES, GrowingGraphDataset, GrowingGraphStore
 from evaluation.metrics import MaskedMetricAccumulator, masked_mae
-from models.baselines import ChannelIndependentLinear, LastValidBaseline
-
-
-DEFAULT_PROCESSED_ROOT = Path(
-    r"E:\Projects_Python\immersed_tunnel\growing_graph_preprocessing\processed"
+from models.baselines import (
+    ChannelIndependentLinear,
+    ChannelIndependentNLinear,
+    LastValidBaseline,
 )
+
+
+DEFAULT_PROCESSED_ROOT = Path(__file__).resolve().parents[1] / "growing_graph_preprocessing" / "processed"
 
 
 def set_seed(seed: int) -> None:
@@ -54,9 +56,19 @@ def make_loader(
     )
 
 
+def forward_model(
+    model: torch.nn.Module,
+    x: torch.Tensor,
+    x_mask: torch.Tensor,
+) -> torch.Tensor:
+    if isinstance(model, (LastValidBaseline, ChannelIndependentNLinear)):
+        return model(x, x_mask)
+    return model(x)
+
+
 @torch.no_grad()
 def validation_loss(
-    model: ChannelIndependentLinear,
+    model: torch.nn.Module,
     loader: DataLoader[Any],
     device: torch.device,
 ) -> float:
@@ -67,7 +79,7 @@ def validation_loss(
         x = batch["x"].to(device)
         y = batch["y"].to(device)
         y_mask = batch["y_mask"].to(device)
-        prediction = model(x)
+        prediction = forward_model(model, x, batch["x_mask"].to(device))
         valid = y_mask > 0
         numerator += float(
             torch.where(valid, (prediction - y).abs(), torch.zeros_like(prediction)).sum().cpu()
@@ -77,7 +89,7 @@ def validation_loss(
 
 
 def train_linear(
-    model: ChannelIndependentLinear,
+    model: torch.nn.Module,
     train_loader: DataLoader[Any],
     val_loader: DataLoader[Any],
     *,
@@ -92,7 +104,9 @@ def train_linear(
         model.parameters(), lr=learning_rate, weight_decay=weight_decay
     )
     best_state = copy.deepcopy(model.state_dict())
-    best_val = float("inf")
+    best_val = validation_loss(model, val_loader, device)
+    initial_val = best_val
+    print(f"    epoch=0 initial_val_mae={initial_val:.6f}", flush=True)
     stale_epochs = 0
     history: list[dict[str, float | int]] = []
     for epoch in range(1, epochs + 1):
@@ -104,7 +118,7 @@ def train_linear(
             y = batch["y"].to(device)
             y_mask = batch["y_mask"].to(device)
             optimizer.zero_grad(set_to_none=True)
-            prediction = model(x)
+            prediction = forward_model(model, x, batch["x_mask"].to(device))
             loss = masked_mae(prediction, y, y_mask)
             loss.backward()
             optimizer.step()
@@ -123,7 +137,12 @@ def train_linear(
             if stale_epochs >= patience:
                 break
     model.load_state_dict(best_state)
-    return {"best_val_mae": best_val, "epochs_ran": len(history), "history": history}
+    return {
+        "initial_val_mae": initial_val,
+        "best_val_mae": best_val,
+        "epochs_ran": len(history),
+        "history": history,
+    }
 
 
 @torch.no_grad()
@@ -141,10 +160,7 @@ def evaluate_model(
     )
     for batch in loader:
         x = batch["x"].to(device)
-        if model_name == "LastValidBaseline":
-            prediction = model(x, batch["x_mask"].to(device))
-        else:
-            prediction = model(x)
+        prediction = forward_model(model, x, batch["x_mask"].to(device))
         accumulator.update(
             prediction,
             batch["y"].to(device),
@@ -170,11 +186,20 @@ def write_markdown(
     records: list[dict[str, Any]],
     args: argparse.Namespace,
 ) -> None:
+    if args.max_train_anchors <= 0 and args.max_val_anchors <= 0:
+        fitting_note = (
+            "All train, validation, and test anchors are used. Model selection uses validation metrics only."
+        )
+    else:
+        fitting_note = (
+            "All test anchors are evaluated. The parameterized pilot uses a deterministic, evenly spaced "
+            "subset of training/validation anchors to keep the CPU check lightweight; actual counts are "
+            "reported below."
+        )
     lines = [
         "# Lightweight baseline summary",
         "",
-        "All test anchors are evaluated. The linear pilot uses a deterministic, evenly spaced subset of "
-        "training/validation anchors to keep the end-to-end CPU check lightweight; actual counts are reported below.",
+        fitting_note,
         "",
     ]
     group_headers = [
@@ -223,7 +248,7 @@ def write_markdown(
     lines.extend(["", "## Linear pilot fitting", ""])
     fitting_rows: list[list[str]] = []
     for record in records:
-        if record["model"] != "ChannelIndependentLinear":
+        if record["model"] == "LastValidBaseline":
             continue
         training = record["training"]
         fitting_rows.append(
@@ -305,43 +330,46 @@ def main() -> int:
         val_subset = deterministic_subset(val_dataset, args.max_val_anchors)
         train_loader = make_loader(train_subset, args.batch_size, shuffle=True, seed=args.seed)
         val_loader = make_loader(val_subset, args.batch_size, shuffle=False, seed=args.seed)
-        linear = ChannelIndependentLinear(store.lookback, store.horizon)
-        print(
-            f"[{dataset_name}] training ChannelIndependentLinear "
-            f"({len(train_subset)}/{len(train_dataset)} train anchors)",
-            flush=True,
+        parameterized_models = (
+            ("ChannelIndependentLinear", ChannelIndependentLinear(store.lookback, store.horizon)),
+            ("ChannelIndependentNLinear", ChannelIndependentNLinear(store.lookback, store.horizon)),
         )
-        training = train_linear(
-            linear,
-            train_loader,
-            val_loader,
-            device=device,
-            epochs=args.epochs,
-            learning_rate=args.learning_rate,
-            weight_decay=args.weight_decay,
-            patience=args.patience,
-        )
-        training.update(
-            {
-                "train_anchors_used": len(train_subset),
-                "train_anchors_available": len(train_dataset),
-                "val_anchors_used": len(val_subset),
-                "val_anchors_available": len(val_dataset),
-            }
-        )
-        torch.save(linear.state_dict(), checkpoint_dir / f"{dataset_name}_channel_linear.pt")
-        print(f"[{dataset_name}] evaluating ChannelIndependentLinear", flush=True)
-        linear_metrics = evaluate_model(
-            linear, "ChannelIndependentLinear", test_loader, store, device
-        )
-        records.append(
-            {
-                "dataset": dataset_name,
-                "model": "ChannelIndependentLinear",
-                "metrics": linear_metrics,
-                "training": training,
-            }
-        )
+        for model_name, model in parameterized_models:
+            print(
+                f"[{dataset_name}] training {model_name} "
+                f"({len(train_subset)}/{len(train_dataset)} train anchors)",
+                flush=True,
+            )
+            training = train_linear(
+                model,
+                train_loader,
+                val_loader,
+                device=device,
+                epochs=args.epochs,
+                learning_rate=args.learning_rate,
+                weight_decay=args.weight_decay,
+                patience=args.patience,
+            )
+            training.update(
+                {
+                    "train_anchors_used": len(train_subset),
+                    "train_anchors_available": len(train_dataset),
+                    "val_anchors_used": len(val_subset),
+                    "val_anchors_available": len(val_dataset),
+                }
+            )
+            checkpoint_name = model_name.replace("ChannelIndependent", "channel_").lower()
+            torch.save(model.state_dict(), checkpoint_dir / f"{dataset_name}_{checkpoint_name}.pt")
+            print(f"[{dataset_name}] evaluating {model_name}", flush=True)
+            model_metrics = evaluate_model(model, model_name, test_loader, store, device)
+            records.append(
+                {
+                    "dataset": dataset_name,
+                    "model": model_name,
+                    "metrics": model_metrics,
+                    "training": training,
+                }
+            )
         print(f"[{dataset_name}] finished in {time.perf_counter() - started:.1f}s", flush=True)
 
     payload = {

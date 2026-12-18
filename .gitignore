@@ -8,6 +8,7 @@ __pycache__/
 .vscode/
 .env
 results/checkpoints/
+results/**/checkpoints/
 *.log
 Thumbs.db
 .DS_Store
